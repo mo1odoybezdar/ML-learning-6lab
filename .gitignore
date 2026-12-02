@@ -1,0 +1,37 @@
+# Данные
+/data/*
+!/data/README.md
+*.csv
+*.zip
+
+# Генерируемые результаты
+/figures/*.png
+/figures/*.pdf
+/results/*.json
+/models/*.joblib
+/models/*.pkl
+
+# Материалы для сдачи
+*.docx
+*.pptx
+*.pdf
+
+# Python и Jupyter
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Локальные настройки и секреты
+.env
+*.key
+kaggle.json
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
