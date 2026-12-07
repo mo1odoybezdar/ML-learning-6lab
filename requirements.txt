@@ -4,3 +4,4 @@ scikit-learn==1.9.1
 ipykernel==7.4.0
 xgboost>=3.0
 catboost>=1.2.8
+shap==0.54.1
