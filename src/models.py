@@ -14,7 +14,7 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import StratifiedKFold, cross_validate
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_validate
 from sklearn.pipeline import Pipeline
 from sklearn.tree import DecisionTreeClassifier
 
@@ -42,6 +42,26 @@ TREE_VARIANTS = {
 }
 # Справочное дерево без ограничений: показывает, как выглядит переобучение.
 UNLIMITED_TREE = {"criterion": "gini", "max_depth": None, "min_samples_leaf": 1}
+
+# Сетки для подбора гиперпараметров ансамблей (Этап 4). Имена с префиксом model__ —
+# параметры шага "model" в Pipeline. Базовые значения входят в сетки.
+# learning_rate у бустингов не перебираем и оставляем 0.05.
+PARAM_GRIDS = {
+    "Extra Trees": {
+        "model__n_estimators": [100, 300, 500],
+        "model__max_depth": [4, 8, None],
+    },
+    "XGBoost": {
+        "model__n_estimators": [100, 300, 500],
+        "model__max_depth": [2, 3, 5],
+    },
+    "CatBoost": {
+        "model__iterations": [100, 300, 500],
+        "model__depth": [3, 4, 6],
+    },
+}
+TUNING_SCORING = {"roc_auc": "roc_auc", "f1": "f1", "recall": "recall"}
+CV_TABLE_COLUMNS = ["CV ROC-AUC", "CV ROC-AUC (std)", "CV F1", "CV Recall"]
 
 
 def class_ratio(y):
@@ -272,6 +292,85 @@ def select_best_tree(X_train, y_train):
     table = pd.DataFrame(rows).T
     best_name = table.sort_values(["CV ROC-AUC", "CV F1"], ascending=False).index[0]
     return best_name, table
+
+
+def _format_params(params):
+    """Параметры одной комбинации в виде строки без префикса model__."""
+    return ", ".join(f"{key.removeprefix('model__')}={value}" for key, value in params.items())
+
+
+def _search_table(name, search):
+    """Таблица всех комбинаций одного GridSearchCV (std считаем с ddof=1, как в cross_validate_model)."""
+    results = search.cv_results_
+    folds = {
+        metric: pd.DataFrame([results[f"split{i}_test_{metric}"] for i in range(CV_FOLDS)]).T
+        for metric in TUNING_SCORING
+    }
+    table = pd.DataFrame(
+        {
+            "Модель": name,
+            "Параметры": [_format_params(params) for params in results["params"]],
+            "CV ROC-AUC": folds["roc_auc"].mean(axis=1),
+            "CV ROC-AUC (std)": folds["roc_auc"].std(axis=1),
+            "CV F1": folds["f1"].mean(axis=1),
+            "CV Recall": folds["recall"].mean(axis=1),
+        }
+    )
+    table["Выбрана"] = table.index == search.best_index_
+    return table
+
+
+def tune_model(model, param_grid, X_train, y_train):
+    """GridSearchCV по сетке на train: те же фолды, что в cross_validate_model.
+
+    Лучшая комбинация выбирается по среднему CV ROC-AUC и переобучается на всём train
+    (refit), test в подборе не участвует. F1 и recall считаем попутно для таблицы.
+    """
+    cv = StratifiedKFold(n_splits=CV_FOLDS, shuffle=True, random_state=RANDOM_STATE)
+    search = GridSearchCV(
+        model,
+        param_grid,
+        scoring=TUNING_SCORING,
+        refit="roc_auc",
+        cv=cv,
+        error_score="raise",
+    )
+    return search.fit(X_train, y_train)
+
+
+def tune_models(models, X_train, y_train, param_grids=None):
+    """Подбор параметров для каждой модели из словаря.
+
+    Возвращает три объекта: словарь обученных лучших моделей (те же ключи, что у models),
+    таблицу всех проверенных комбинаций и словарь лучших параметров.
+    """
+    param_grids = PARAM_GRIDS if param_grids is None else param_grids
+    tuned, tables, best_params = {}, [], {}
+    for name, model in models.items():
+        search = tune_model(model, param_grids[name], X_train, y_train)
+        tuned[name] = search.best_estimator_
+        best_params[name] = {
+            key.removeprefix("model__"): value for key, value in search.best_params_.items()
+        }
+        tables.append(_search_table(name, search))
+    return tuned, pd.concat(tables, ignore_index=True), best_params
+
+
+def best_cv_scores(tuning_table):
+    """CV-метрики выбранных комбинаций: строки — модели, столбцы — CV_TABLE_COLUMNS."""
+    chosen = tuning_table[tuning_table["Выбрана"]]
+    return chosen.set_index("Модель")[CV_TABLE_COLUMNS]
+
+
+def count_close_to_best(tuning_table):
+    """Для каждой модели: сколько комбинаций отстают от выбранной по CV ROC-AUC
+    не больше, чем на её std по фолдам (такие комбинации по кросс-валидации неотличимы)."""
+    counts = {}
+    for name, group in tuning_table.groupby("Модель", sort=False):
+        best = group[group["Выбрана"]].iloc[0]
+        close = group["CV ROC-AUC"] >= best["CV ROC-AUC"] - best["CV ROC-AUC (std)"]
+        counts[name] = int(close.sum())
+    return pd.Series(counts, name="Комбинаций в пределах std")
 
 
 def to_markdown_table(table, digits=4):
